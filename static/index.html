@@ -704,16 +704,63 @@
                     body: formData
                 });
 
-                if (!response.ok) throw new Error(t('uploadFailed'));
+                // 先检查响应状态
+                if (!response.ok) {
+                    // 服务器返回了错误状态码，尝试读取错误信息
+                    let errorMsg = `${t('uploadFailed')}: HTTP ${response.status} ${response.statusText}`;
+                    try {
+                        const errorResult = await response.json();
+                        errorMsg = errorResult.error || errorResult.message || errorMsg;
+                    } catch (e) {
+                        // 如果无法解析JSON，使用状态码作为错误信息
+                        console.error('无法解析错误响应:', e);
+                    }
+                    showMessage('uploadMessage', errorMsg, true);
+                    return;
+                }
+
+                // 处理正常响应
+                let result;
+                try {
+                    result = await response.json();
+                } catch (e) {
+                    console.error('JSON解析错误:', e);
+                    showMessage('uploadMessage', `${t('uploadFailed')}: 无法解析服务器响应`, true);
+                    return;
+                }
                 
-                const result = await response.json();
                 const messages = Object.values(result.data || {});
-                const hasError = messages.some(msg => msg.includes('失败') || msg.includes('failed'));
+                if (messages.length === 0) {
+                    showMessage('uploadMessage', t('uploadFailed') + ': 没有文件被处理', true);
+                    return;
+                }
                 
-                showMessage('uploadMessage', messages.join('; '), hasError);
-                loadFiles(currentPath);
+                const hasError = messages.some(msg => 
+                    msg.includes('失败') || 
+                    msg.includes('failed') || 
+                    msg.includes('错误') ||
+                    msg.includes('error') ||
+                    msg.includes('非法字符')
+                );
+                
+                // 显示每个文件的处理结果（带文件名）
+                const fileArray = Array.from(files);
+                const messageText = messages.length === 1 
+                    ? messages[0] 
+                    : messages.map((msg, idx) => {
+                        const fileName = fileArray[idx]?.name || `文件${idx + 1}`;
+                        return `${fileName}: ${msg}`;
+                    }).join('; ');
+                
+                showMessage('uploadMessage', messageText, hasError);
+                
+                if (!hasError) {
+                    loadFiles(currentPath);
+                }
             } catch (error) {
-                showMessage('uploadMessage', `${t('uploadFailed')}: ${error.message}`, true);
+                console.error('上传错误:', error);
+                const errorMsg = error.message || error.toString() || t('uploadFailed');
+                showMessage('uploadMessage', `${t('uploadFailed')}: ${errorMsg}`, true);
             }
         }
 
@@ -766,10 +813,58 @@
             }
         });
 
+        // ========== 实时刷新 ==========
+        let lastChatCount = 0;
+        let chatPollInterval = null;
+
+        function startChatPolling() {
+            // 每3秒轮询一次聊天记录
+            if (chatPollInterval) {
+                clearInterval(chatPollInterval);
+            }
+            chatPollInterval = setInterval(async () => {
+                try {
+                    const response = await fetch('/api/chats');
+                    if (response.ok) {
+                        const chats = await response.json();
+                        // 只有在消息数量变化时才更新界面
+                        if (chats.length !== lastChatCount) {
+                            lastChatCount = chats.length;
+                            displayChats(chats);
+                        }
+                    }
+                } catch (error) {
+                    // 静默失败，不干扰用户
+                    console.error('轮询聊天记录失败:', error);
+                }
+            }, 3000); // 3秒轮询一次
+        }
+
         // 初始化
         updateI18n();
-        loadChats();
+        loadChats().then(() => {
+            // 加载完成后开始轮询
+            const chatMessages = document.getElementById('chatMessages');
+            if (chatMessages.children.length > 0) {
+                lastChatCount = chatMessages.children.length;
+            }
+            startChatPolling();
+        });
         loadFiles();
+
+        // 页面可见性变化时暂停/恢复轮询
+        document.addEventListener('visibilitychange', () => {
+            if (document.hidden) {
+                if (chatPollInterval) {
+                    clearInterval(chatPollInterval);
+                    chatPollInterval = null;
+                }
+            } else {
+                if (!chatPollInterval) {
+                    startChatPolling();
+                }
+            }
+        });
     </script>
 </body>
 </html>

@@ -1,17 +1,21 @@
 use axum::{
     body::Body,
-    extract::{Multipart, Path, Query, State},
+    extract::{DefaultBodyLimit, Multipart, Path, Query, State},
     http::{header, StatusCode},
     response::{Html, Response},
     routing::{get, post},
     Router,
 };
+use futures::TryStreamExt;
+use bytes::Bytes;
 use chrono::{DateTime, Local};
+use futures::StreamExt;
 use serde::{Deserialize, Serialize};
 use std::{
     collections::HashMap,
     path::PathBuf,
 };
+use tokio::io::AsyncWriteExt;
 use tower_http::cors::CorsLayer;
 use zip::write::{FileOptions, ZipWriter};
 
@@ -60,17 +64,42 @@ struct ApiResponse<T> {
 
 #[tokio::main]
 async fn main() {
-    // 初始化目录
+    // 加载 .env 文件（如果存在）
+    if let Err(e) = dotenvy::dotenv() {
+        eprintln!("注意: 无法加载 .env 文件: {}（将使用环境变量或默认值）", e);
+    }
+
+    // 读取端口配置（默认 3000）
+    let port = std::env::var("PORT")
+        .unwrap_or_else(|_| "3000".to_string())
+        .parse::<u16>()
+        .unwrap_or_else(|_| {
+            eprintln!("警告: PORT 环境变量无效，使用默认端口 3000");
+            3000
+        });
+
+    // 读取服务目录配置（默认当前目录）
     let base_dir = std::env::var("BASE_DIR")
         .map(PathBuf::from)
         .unwrap_or_else(|_| std::env::current_dir().unwrap());
 
-    let chat_dir = base_dir.join("chats");
-    if let Err(e) = std::fs::create_dir_all(&chat_dir) {
-        eprintln!("警告: 无法创建聊天记录目录: {}", e);
+    // 读取聊天记录目录配置（默认 base_dir/chats）
+    let chat_dir = std::env::var("CHAT_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|_| base_dir.join("chats"));
+
+    // 确保目录存在
+    if let Err(e) = std::fs::create_dir_all(&base_dir) {
+        eprintln!("错误: 无法创建服务目录 {}: {}", base_dir.display(), e);
+        std::process::exit(1);
     }
 
-    println!("文件服务启动在: http://0.0.0.0:3000");
+    if let Err(e) = std::fs::create_dir_all(&chat_dir) {
+        eprintln!("警告: 无法创建聊天记录目录 {}: {}", chat_dir.display(), e);
+    }
+
+    let bind_addr = format!("0.0.0.0:{}", port);
+    println!("文件服务启动在: http://{}", bind_addr);
     println!("服务目录: {}", base_dir.display());
     println!("聊天记录目录: {}", chat_dir.display());
 
@@ -83,12 +112,18 @@ async fn main() {
         .route("/api/upload", post(upload_file))
         .route("/api/chat", post(save_chat))
         .route("/api/chats", get(list_chats))
+        .layer(DefaultBodyLimit::max(1024 * 1024 * 1024)) // 设置最大请求体大小为1GB
         .layer(CorsLayer::permissive())
         .with_state(state);
 
-    let listener = tokio::net::TcpListener::bind("0.0.0.0:3000")
+    let listener = tokio::net::TcpListener::bind(&bind_addr)
         .await
-        .unwrap();
+        .unwrap_or_else(|e| {
+            eprintln!("错误: 无法绑定地址 {}: {}", bind_addr, e);
+            std::process::exit(1);
+        });
+    
+    println!("服务器已启动，按 Ctrl+C 停止");
     axum::serve(listener, app).await.unwrap();
 }
 
@@ -299,26 +334,71 @@ async fn upload_file(
             continue;
         }
 
-        let target_path = state.base_dir.join(&file_name);
-
-        if !is_safe_path(&target_path, &state.base_dir) {
-            result.insert(file_name.clone(), "路径不安全".to_string());
+        // 检查文件名是否包含路径遍历字符
+        if file_name.contains("..") || file_name.contains('/') || file_name.contains('\\') {
+            result.insert(file_name.clone(), "文件名包含非法字符".to_string());
             continue;
         }
 
-        match field.bytes().await {
-            Ok(data) => {
-                match tokio::fs::write(&target_path, &data).await {
-                    Ok(_) => {
-                        result.insert(file_name.clone(), "上传成功".to_string());
+        // 构建目标路径（直接在base_dir下）
+        // 由于文件名已经检查不包含路径遍历字符，使用join方法应该是安全的
+        let target_path = state.base_dir.join(&file_name);
+
+        // 使用流式处理上传大文件，避免将整个文件加载到内存
+        match tokio::fs::File::create(&target_path).await {
+            Ok(mut file) => {
+                let mut stream = field.into_stream();
+                let mut total_written = 0u64;
+                let mut stream_error = None;
+
+                // 逐块读取流并写入文件
+                while let Some(chunk_result) = stream.next().await {
+                    match chunk_result {
+                        Ok(chunk) => {
+                            let len = chunk.len() as u64;
+                            match file.write_all(&chunk).await {
+                                Ok(_) => {
+                                    total_written += len;
+                                }
+                                Err(e) => {
+                                    stream_error = Some(format!("写入失败: {} ({})", e, e.kind()));
+                                    eprintln!("文件写入错误 {}: {}", file_name, stream_error.as_ref().unwrap());
+                                    break;
+                                }
+                            }
+                        }
+                        Err(e) => {
+                            stream_error = Some(format!("读取数据流失败: {}", e));
+                            eprintln!("数据流读取错误 {}: {}", file_name, stream_error.as_ref().unwrap());
+                            break;
+                        }
                     }
-                    Err(e) => {
-                        result.insert(file_name.clone(), format!("上传失败: {}", e));
+                }
+
+                match stream_error {
+                    Some(error_msg) => {
+                        result.insert(file_name.clone(), error_msg);
+                    }
+                    None => {
+                        // 确保文件被刷新到磁盘
+                        match file.sync_all().await {
+                            Ok(_) => {
+                                eprintln!("文件上传成功 {}: {} 字节 ({:.2} MB)", file_name, total_written, total_written as f64 / 1024.0 / 1024.0);
+                                result.insert(file_name.clone(), format!("上传成功 ({} 字节, {:.2} MB)", total_written, total_written as f64 / 1024.0 / 1024.0));
+                            }
+                            Err(e) => {
+                                let error_msg = format!("同步文件失败: {} ({})", e, e.kind());
+                                eprintln!("文件同步错误 {}: {}", file_name, error_msg);
+                                result.insert(file_name.clone(), error_msg);
+                            }
+                        }
                     }
                 }
             }
             Err(e) => {
-                result.insert(file_name.clone(), format!("读取文件数据失败: {}", e));
+                let error_msg = format!("创建文件失败: {} ({})", e, e.kind());
+                eprintln!("文件创建错误 {}: {}", file_name, error_msg);
+                result.insert(file_name.clone(), error_msg);
             }
         }
     }
@@ -343,7 +423,8 @@ async fn save_chat(
     }
 
     let now: DateTime<Local> = Local::now();
-    let timestamp = now.format("%Y%m%d_%H%M%S");
+    // 使用格式 YYYYMMDDHHMMSS (无下划线) 以便与解析逻辑匹配
+    let timestamp = now.format("%Y%m%d%H%M%S");
     let title = req.title.clone().filter(|t| !t.trim().is_empty());
     
     let filename = format!("{}.txt", timestamp);
@@ -386,24 +467,25 @@ async fn list_chats(State(state): State<AppState>) -> Result<axum::Json<Vec<Chat
                                         .unwrap_or("")
                                         .to_string();
 
-                                    // 从文件名提取时间戳 (格式: YYYYMMDDHHMMSS.txt)
-                                    let time_str = if filename.len() >= 15 {
+                                    // 从文件名提取时间戳 (格式: YYYYMMDDHHMMSS.txt 或 YYYYMMDD_HHMMSS.txt)
+                                    let time_str = {
                                         let timestamp = filename.trim_end_matches(".txt");
-                                        if timestamp.len() == 14 {
+                                        // 移除下划线（支持旧格式）
+                                        let timestamp_clean = timestamp.replace('_', "");
+                                        
+                                        if timestamp_clean.len() == 14 && timestamp_clean.chars().all(|c| c.is_ascii_digit()) {
                                             format!(
                                                 "{}-{}-{} {}:{}:{}",
-                                                &timestamp[0..4],
-                                                &timestamp[4..6],
-                                                &timestamp[6..8],
-                                                &timestamp[8..10],
-                                                &timestamp[10..12],
-                                                &timestamp[12..14]
+                                                &timestamp_clean[0..4],
+                                                &timestamp_clean[4..6],
+                                                &timestamp_clean[6..8],
+                                                &timestamp_clean[8..10],
+                                                &timestamp_clean[10..12],
+                                                &timestamp_clean[12..14]
                                             )
                                         } else {
                                             "未知时间".to_string()
                                         }
-                                    } else {
-                                        "未知时间".to_string()
                                     };
 
                                     chats.push(ChatMessage {
@@ -422,8 +504,8 @@ async fn list_chats(State(state): State<AppState>) -> Result<axum::Json<Vec<Chat
         Err(_) => return Err(StatusCode::INTERNAL_SERVER_ERROR),
     }
 
-    // 按时间倒序排列
-    chats.sort_by(|a, b| b.id.cmp(&a.id));
+    // 按时间正序排列（最早的在上，最新的在下）
+    chats.sort_by(|a, b| a.id.cmp(&b.id));
 
     Ok(axum::Json(chats))
 }
